@@ -18,6 +18,10 @@ function repository {
     if($r.full_name -ne $repo){throw 'Repository mismatch'}
     return $r
 }
+function restrictedAccount {
+    $sid="S-1-5-20"
+    if(Get-LocalGroupMember -SID S-1-5-32-544 | Where-Object {$_.SID.Value -in @($sid,"S-1-1-0","S-1-5-11","S-1-5-6")}){throw "Unsafe administrators membership"}
+}
 function serviceInfo {
     $name=$env:MANAGER_SERVICE
     if($name -notmatch '^actions\.runner\.[a-zA-Z0-9_.-]+$'){throw 'Select official service'}
@@ -33,7 +37,7 @@ function serviceInfo {
 }
 function installRunner {
     $r=repository
-    if(!$r.private -or $r.full_name -eq 'rtravel604-art/lca-runner-manager'){throw 'Private target required'}
+    if($r.private -isnot [bool] -or !$r.private -or $r.full_name -eq 'rtravel604-art/lca-runner-manager'){throw 'Private target required'}
     if(Test-Path -LiteralPath $root){throw 'Installation already exists'}
     $release=api 'repos/actions/runner/releases/latest'
     $version=$release.tag_name
@@ -57,25 +61,54 @@ switch($action){
     'inspect' {
         Get-CimInstance Win32_Service -Filter "Name LIKE 'actions.runner.%'" -OperationTimeoutSec 8 | ForEach-Object {"$($_.Name)  $($_.State)  $($_.StartName)"}
         foreach($tool in 'git','rustup','rustc','cargo','cargo-clippy','rustfmt','python','gh'){
-            "$tool • $(if(Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue){'found'}else{'missing'})"
+            "$tool - $(if(Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue){'found'}else{'missing'})"
         }
         "Manager elevated: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
         "Runner config present: $(Test-Path "$root\.runner")"
         "Build tools: $(Test-Path "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*")"
         "Windows SDK: $(Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\*")"
-        if($env:MANAGER_SERVICE){$s=serviceInfo; "Verified Network Service • $($s.State) • $($s.StartMode)"}
+        if($env:MANAGER_SERVICE){$s=serviceInfo; "Verified Network Service - $($s.State) - $($s.StartMode)"}
     }
 
     'configure' {
         if(!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw "Administrator console required"}
         $r=repository
-        if(!$r.private -or (Test-Path $root)){throw "Fresh private registration required"}
+        if($r.private -isnot [bool] -or !$r.private -or (Test-Path $root)){throw "Fresh private registration required"}
+        restrictedAccount
         installRunner
         if(!(Test-Path "$root\config.cmd")){throw "Download first"}
-        $hash=(Get-FileHash "$root\config.cmd").Hash
-        if(!$hash){throw "Missing configuration program"}
-        Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /c C:\actions-runner\config.cmd" -WorkingDirectory $root
-        "Official wizard launched. Verify service and GitHub after completion."
+        # Pass the temporary secret only to the official listener. Never log child output.
+        $token=(api "repos/$repo/actions/runners/registration-token" 'POST').token
+        if(!$token){throw 'No registration token'}
+        if((Test-Path "$root\.runner") -or !(repository).private){throw "Changed registration state"}
+        $info=[Diagnostics.ProcessStartInfo]::new()
+        $info.FileName="$root\bin\Runner.Listener.exe"
+        $info.WorkingDirectory=$root
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.RedirectStandardOutput=$true
+        $info.RedirectStandardError=$true
+        $info.Arguments="configure --unattended --url https://github.com/$repo --name $env:COMPUTERNAME --work _work --labels lca-ci --runasservice --windowslogonaccount `"NT AUTHORITY\NETWORK SERVICE`""
+        foreach($key in @($info.EnvironmentVariables.Keys)){
+            if($key -match '^(ACTIONS_RUNNER_|RUNNER_|GITHUB_|GH_|MANAGER_)'){ $info.EnvironmentVariables.Remove($key) }
+        }
+        $info.EnvironmentVariables['ACTIONS_RUNNER_INPUT_TOKEN']=$token
+        try{
+            $proc=[Diagnostics.Process]::Start($info)
+            $stdout=$proc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+            $stderr=$proc.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+            if(!$proc.WaitForExit(60000)){ $proc.Kill(); throw 'Configuration timeout. Inspect partial state.' }
+            if($proc.ExitCode){throw 'Official registration failed'}
+        }finally{
+            $info.EnvironmentVariables.Remove('ACTIONS_RUNNER_INPUT_TOKEN')
+            $token=$null
+        }
+        $env:MANAGER_SERVICE=(Get-Content -Raw -LiteralPath "$root\.service").Trim()
+        $svc=serviceInfo
+        $registration=Get-Content -Raw -LiteralPath "$root\.runner"|ConvertFrom-Json
+        if($registration.gitHubUrl.TrimEnd('/') -ne "https://github.com/$repo"){throw 'Registration target mismatch'}
+        $remote=api "repos/$repo/actions/runners/$([long]$registration.agentId)"
+        "Registered $($remote.name) - $($remote.status) - $($svc.Name) - $($svc.State)"
     }
     {$_ -in 'start','stop','restart','disable','enable'} {
         $s=serviceInfo
@@ -87,7 +120,7 @@ switch($action){
             'enable' {Set-Service -Name $s.Name -StartupType Automatic}
         }
         $after=serviceInfo
-        "$($after.State) • $($after.StartMode)"
+        "$($after.State) - $($after.StartMode)"
     }
     'jobs' {
         $r=repository
@@ -103,8 +136,8 @@ switch($action){
         if($action -eq 'details'){
             $jobs=api "$route/jobs?per_page=100"
             foreach($j in $jobs.jobs){
-                "$($j.id)  $($j.name)  $($j.runner_name)  $($j.status)  $($j.conclusion)  $($j.started_at) – $($j.completed_at)"
-                foreach($step in $j.steps){"  $($step.name) • $($step.status) $($step.conclusion)"}
+                "$($j.id)  $($j.name)  $($j.runner_name)  $($j.status)  $($j.conclusion)  $($j.started_at) - $($j.completed_at)"
+                foreach($step in $j.steps){"  $($step.name) - $($step.status) $($step.conclusion)"}
             }
         }else{
             $null=api "$route/$action" 'POST'

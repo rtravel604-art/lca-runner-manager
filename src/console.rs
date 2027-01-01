@@ -51,7 +51,7 @@ fn execute(action: &str, repo: &str, service: &str, id: u64) -> Answer {
 Ok(Some(status)) if status.success()=>break,
 Ok(Some(_))=>return Err("Operation failed. Check permissions, service identity, GitHub CLI authentication and rate limits.".into()),
 Err(_)=>return Err("Process status unavailable".into()),
-_ if start.elapsed().as_secs()>if action=="configure"{200}else{40}=>{let _=process.kill();let _=process.wait();return Err("Timeout • verify state before retry".into())},
+_ if start.elapsed().as_secs()>if action=="configure"{270}else{40}=>{let _=process.kill();let _=process.wait();return Err("Timeout • verify state before retry".into())},
 _=>std::thread::sleep(Duration::from_millis(100))
 }
     }
@@ -106,31 +106,73 @@ struct Metrics {
     net: u64,
     disk: u64,
     processes: Vec<String>,
+    service: String,
+    runner_cpu: f32,
+    runner_mem: u64,
 }
-fn monitor() -> Receiver<Metrics> {
+fn monitor() -> (Receiver<Metrics>, mpsc::SyncSender<String>) {
+    let (set, config) = mpsc::sync_channel::<String>(1);
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut sys = System::new();
+        let mut service = String::new();
         let mut net = Networks::new_with_refreshed_list();
         loop {
             sys.refresh_cpu_usage();
             sys.refresh_memory();
             sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
             net.refresh(true);
+            if let Ok(name) = config.try_recv() {
+                service = name
+            }
+            let state = crate::windows::service_state(&service, crate::storage::ROOT.as_ref());
+            let pid = state.as_ref().ok().map(|s| s.2).unwrap_or(0);
             let mut sample = Metrics {
+                service: match state {
+                    Ok((4, _, _)) => format!("Running • PID {pid}"),
+                    Ok((1, 4, _)) => "Stopped • disabled".into(),
+                    Ok((1, _, _)) => "Stopped".into(),
+                    Ok((n, _, _)) => format!("Service state {n}"),
+                    Err(e) => e.to_string(),
+                },
                 cpu: sys.global_cpu_usage(),
                 used: sys.used_memory(),
                 total: sys.total_memory(),
                 net: net.values().map(|n| n.received() + n.transmitted()).sum(),
                 ..Default::default()
             };
+            let mut members = std::collections::HashSet::new();
+            if pid != 0
+                && let Some(process) = sys.process(sysinfo::Pid::from_u32(pid))
+                && process.exe().is_some_and(|e| {
+                    e.to_string_lossy()
+                        .eq_ignore_ascii_case(r"C:\actions-runner\bin\RunnerService.exe")
+                })
+            {
+                members.insert(sysinfo::Pid::from_u32(pid));
+                loop {
+                    let old = members.len();
+                    for (child, p) in sys.processes() {
+                        if let Some(parent) = p.parent()
+                            && members.contains(&parent)
+                            && sys
+                                .process(parent)
+                                .is_some_and(|ancestor| ancestor.start_time() <= p.start_time())
+                        {
+                            members.insert(*child);
+                        }
+                    }
+                    if members.len() == old {
+                        break;
+                    }
+                }
+            }
             for (pid, p) in sys.processes() {
                 let io = p.disk_usage();
                 sample.disk += io.read_bytes + io.written_bytes;
-                if let Some(path) = p.exe()
-                    && path.starts_with(r"C:\actions-runner\bin")
-                    && p.name().to_string_lossy().starts_with("Runner")
-                {
+                if members.contains(pid) {
+                    sample.runner_cpu += p.cpu_usage() / sys.cpus().len().max(1) as f32;
+                    sample.runner_mem += p.memory();
                     sample.processes.push(format!(
                         "{}  PID {}   {:.1}% CPU   {}   {}s",
                         p.name().to_string_lossy(),
@@ -147,7 +189,7 @@ fn monitor() -> Receiver<Metrics> {
             std::thread::sleep(Duration::from_secs(2))
         }
     });
-    rx
+    (rx, set)
 }
 struct Task {
     action: String,
@@ -164,6 +206,8 @@ pub struct Console {
     details: String,
     filter: String,
     metrics: Receiver<Metrics>,
+    config: mpsc::SyncSender<String>,
+    pub local: String,
     samples: VecDeque<Metrics>,
     tray: Option<TrayIcon>,
     pub hidden: bool,
@@ -174,6 +218,7 @@ pub struct Console {
 }
 impl Console {
     pub fn new() -> Self {
+        let (metrics, config) = monitor();
         Self {
             repo: String::new(),
             task: None,
@@ -183,7 +228,9 @@ impl Console {
             jobs: Value::Null,
             details: String::new(),
             filter: String::new(),
-            metrics: monitor(),
+            metrics,
+            config,
+            local: "Checking local service".into(),
             samples: VecDeque::new(),
             tray: tray(),
             hidden: false,
@@ -217,7 +264,9 @@ impl Console {
         });
     }
     pub fn tick(&mut self, ctx: &Context, service: &str, page: &mut usize, busy: bool) {
+        let _ = self.config.try_send(service.to_owned());
         if let Ok(m) = self.metrics.try_recv() {
+            self.local = m.service.clone();
             self.samples.push_back(m);
             if self.samples.len() > 90 {
                 self.samples.pop_front();
@@ -227,6 +276,7 @@ impl Console {
             && let Ok(result) = task.rx.try_recv()
         {
             let previous = self.online.clone();
+            let last_result = self.jobs["runs"].get(0).cloned();
             self.status = match result {
                 Ok(data) if task.action == "jobs" && task.target == self.repo => {
                     self.jobs = serde_json::from_str(&data).unwrap_or_default();
@@ -274,7 +324,10 @@ impl Console {
                 let _ = t.set_tooltip(Some(format!("Runner Manager • {}", self.online)));
             }
             if self.notify
-                && (previous != self.online || self.status.starts_with("Operation failed"))
+                && (previous != self.online
+                    || self.status.starts_with("Operation failed")
+                    || (last_result != self.jobs["runs"].get(0).cloned()
+                        && self.jobs["runs"][0]["status"] == "completed"))
             {
                 ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
                     UserAttentionType::Informational,
@@ -349,13 +402,15 @@ if ui.button("Diagnostics").clicked(){self.request("inspect",svc,0)}
 }
 if matches!(page,0|4|6){
 ui.heading("Windows service");
-ui.label(svc);
+ui.label(if svc.is_empty(){"Enter the service name in Settings."}else{svc});
 ui.horizontal_wrapped(|ui|{for a in ["start","stop","restart","disable","enable"]{if ui.button(a).clicked(){self.request(a,svc,0)}}});
 ui.label("Disable startup and stop after draining jobs. Enable restores Automatic startup.");
 ui.label(&self.diagnostics);
+if !self.jobs.is_null(){ui.label(format!("Repository private: {}",self.jobs["private"]));}
 }
 match page{
 0|1=>{
+if page==0&&let Some(m)=self.samples.back(){ui.heading(format!("CPU {:.1}%    •    RAM {} / {}",m.cpu,crate::size(m.used),crate::size(m.total)));}
 if page==1{ui.label("Filter by branch, event, status or conclusion");ui.text_edit_singleline(&mut self.filter);ui.label(&self.details);}
 let repo=self.repo.clone();
 if self.jobs.is_null(){ui.weak("Enter a repository and refresh to load recent runs. Sign in with gh auth login first.");}
@@ -387,19 +442,19 @@ let (rect,_)=ui.allocate_exact_size(vec2(ui.available_width().clamp(320.,850.),7
 ui.painter().rect_filled(rect,4.,ui.visuals().faint_bg_color);
 for (i,v) in values.iter().enumerate(){let x=rect.right()-rect.width()*(values.len()-1-i) as f32/90.;ui.painter().vline(x,rect.bottom()-rect.height()*v/peak..=rect.bottom(),Stroke::new(rect.width()/100.,Color32::from_rgb(55,143,213)));}
 }
-ui.heading("Runner image candidates • path only");for line in &m.processes{ui.label(line);}
+ui.heading("Service process tree");
+if m.processes.is_empty(){ui.label("No verified service process");}else{ui.label(format!("{:.1}% CPU • {}",m.runner_cpu,crate::size(m.runner_mem)));}for line in &m.processes{ui.label(line);}
 }else{ui.spinner();}
 },
-4=>{ui.heading("Installation");ui.label("Use a trusted private repository only. Run diagnostics first. Download verifies the official Windows x64 archive. Registration requires the official interactive wizard in an elevated console.");
-if ui.button("Install and launch official registration wizard").clicked(){self.request("configure",svc,0)}
-ui.monospace(r"cd C:\actions-runner
-.\config.cmd");
-ui.label("Enter repository URL, temporary token, runner name and labels at the prompts. Choose service mode and NT AUTHORITY\\NETWORK SERVICE. Enter the resulting service name in Settings and run diagnostics. Never use public or fork jobs.");
-if valid_repo(&self.repo){ui.hyperlink_to("Get short-lived registration token",format!("https://github.com/{}/settings/actions/runners/new",self.repo));}
+4=>{ui.heading("Installation");ui.label("Use a trusted private repository only. Run diagnostics first. Download verifies the official Windows x64 archive. Fresh setup requires an elevated session and GitHub CLI repository administration rights. Registration starts the service immediately.");
+if ui.button("Register computer as a service on this private repository").clicked(){self.request("configure",svc,0)}
+ui.monospace("Name: Windows computer name    Label: lca-ci    Service: NETWORK SERVICE");
+ui.label("Wizard requests an ephemeral registration token through GitHub CLI. Save the resulting service name in Settings and run diagnostics. Never use public or fork jobs.");
+if valid_repo(&self.repo){ui.hyperlink_to("Review runner access",format!("https://github.com/{}/settings/actions/runners",self.repo));}
 ui.label("Manager uses GitHub CLI authentication. Network Service is shared and does not isolate untrusted workloads.");
 },
 5=>{if self.events.is_empty(){ui.weak("No manager events in this session.");}for event in &self.events{ui.label(event);}},
-6=>{ui.checkbox(&mut self.notify,"Request attention on connectivity changes");if self.tray.is_some()&&ui.button("Hide to notification area").clicked(){self.hidden=true;ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false))}},
+6=>{ui.checkbox(&mut self.notify,"Notify on connectivity changes, completed runs and errors");if self.tray.is_some()&&ui.button("Hide to notification area").clicked(){self.hidden=true;ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false))}},
 _=>{}
 }
 });

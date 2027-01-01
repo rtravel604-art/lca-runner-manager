@@ -1,6 +1,6 @@
 # Isolated adapter fixtures. No API calls or service changes.
 $ErrorActionPreference='Stop'
-$source=Get-Content -Raw "$PSScriptRoot/../src/operations.ps1"
+$source=Get-Content -Encoding UTF8 -Raw "$PSScriptRoot/../src/operations.ps1"
 $env:MANAGER_ACTION='fixture'
 $source=$source.Replace("default {throw 'Unsupported request'}","'fixture' {}")
 . ([scriptblock]::Create($source))

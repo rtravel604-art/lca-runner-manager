@@ -315,7 +315,10 @@ impl eframe::App for Manager {
                 ui.heading("LCA Runner Manager");
                 ui.separator();
                 ui.label(&self.console.online);
-                ui.label(&self.report.status);
+                ui.label(&self.console.local);
+                if self.page == 3 {
+                    ui.label(&self.report.status);
+                }
             });
             ui.add_space(8.);
         });

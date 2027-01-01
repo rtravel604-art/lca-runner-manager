@@ -27,7 +27,7 @@ jobs:
           cargo test --locked --all-targets
       - shell: powershell
         run: ./tests/adapters.ps1
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --locked --profile dev
       - run: cargo audit
       - run: cargo build --locked --release
       - shell: pwsh

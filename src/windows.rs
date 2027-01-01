@@ -65,7 +65,7 @@ impl Drop for Service {
         }
     }
 }
-pub fn idle(service: &str, root: &Path) -> io::Result<()> {
+pub fn service_state(service: &str, root: &Path) -> io::Result<(u32, u32, u32)> {
     if !service.starts_with("actions.runner.") || service.contains('\0') {
         return Err(Error::other("Official service required"));
     }
@@ -78,8 +78,17 @@ pub fn idle(service: &str, root: &Path) -> io::Result<()> {
             SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS,
         ));
         check(!svc.0.is_null())?;
-        let mut s = zeroed();
-        check(QueryServiceStatus(svc.0, &mut s) != 0)?;
+        let mut s: SERVICE_STATUS_PROCESS = zeroed();
+        let mut count = 0;
+        check(
+            QueryServiceStatusEx(
+                svc.0,
+                SC_STATUS_PROCESS_INFO,
+                (&mut s as *mut SERVICE_STATUS_PROCESS).cast(),
+                size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut count,
+            ) != 0,
+        )?;
         let mut buf = [0u64; 1024];
         let cfg = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
         let mut needed = 0;
@@ -106,16 +115,24 @@ pub fn idle(service: &str, root: &Path) -> io::Result<()> {
             actual.push(*ptr);
             ptr = ptr.add(1)
         }
-        if s.dwCurrentState != SERVICE_STOPPED
-            || (*cfg).dwStartType != SERVICE_DISABLED
-            || !String::from_utf16_lossy(&actual)
-                .trim_matches('"')
-                .eq_ignore_ascii_case(&String::from_utf16_lossy(&expected).replace('/', "\\"))
+        if !String::from_utf16_lossy(&actual)
+            .trim_matches('"')
+            .eq_ignore_ascii_case(&String::from_utf16_lossy(&expected).replace('/', "\\"))
         {
             return Err(Error::other(
                 "Require matching stopped and disabled service",
             ));
         }
+
+        Ok((s.dwCurrentState, (*cfg).dwStartType, s.dwProcessId))
+    }
+}
+pub fn idle(service: &str, root: &Path) -> io::Result<()> {
+    let (state, start, _) = service_state(service, root)?;
+    if state != SERVICE_STOPPED || start != SERVICE_DISABLED {
+        return Err(Error::other("Require stopped and disabled service"));
+    }
+    unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         check(snap != INVALID_HANDLE_VALUE)?;
         let mut e: PROCESSENTRY32W = zeroed();
@@ -137,6 +154,11 @@ pub fn idle(service: &str, root: &Path) -> io::Result<()> {
 
 /// Hold the official listener entry points closed to new opens throughout maintenance.
 pub fn maintenance(root: &Path, service: &str) -> io::Result<Vec<File>> {
+    let locks = lock_images(root)?;
+    idle(service, root)?;
+    Ok(locks)
+}
+fn lock_images(root: &Path) -> io::Result<Vec<File>> {
     let mut locks = vec![
         pin(root, true, false)?.0,
         pin(&root.join("bin"), true, false)?.0,
@@ -161,7 +183,6 @@ pub fn maintenance(root: &Path, service: &str) -> io::Result<Vec<File>> {
         }
         locks.push(f)
     }
-    idle(service, root)?;
     Ok(locks)
 }
 
@@ -200,5 +221,58 @@ pub fn runner_owned(file: &File) -> io::Result<bool> {
         let valid = !owner.is_null() && IsWellKnownSid(owner, WinNetworkServiceSid) != 0;
         LocalFree(descriptor);
         Ok(valid)
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    #[test]
+    fn worker_and_listener_cannot_open_during_maintenance() {
+        let root = std::env::temp_dir().join(format!("admission-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("bin");
+        std::fs::create_dir(&dir).unwrap();
+        let names = [
+            "Runner.Listener.exe",
+            "Runner.Listener.dll",
+            "Runner.Worker.exe",
+            "Runner.Worker.dll",
+            "RunnerService.exe",
+        ];
+        for file in names {
+            std::fs::write(dir.join(file), b"test fixture").unwrap()
+        }
+        assert!(maintenance(&root, "").is_err());
+        let guards = lock_images(&root).unwrap();
+        let clone = dir.clone();
+        std::thread::spawn(move || {
+            for file in names {
+                assert!(File::open(clone.join(file)).is_err())
+            }
+        })
+        .join()
+        .unwrap();
+        drop(guards);
+        for file in names {
+            assert!(File::open(dir.join(file)).is_ok())
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn redirected_path_fails_closed() {
+        let root = std::env::temp_dir().join(format!("junction-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let src = root.join("source");
+        std::fs::create_dir(&src).unwrap();
+        let link = root.join("alias");
+        let status=std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+.args(["-NoProfile","-Command","$ErrorActionPreference='Stop';New-Item -ItemType Junction -Path $env:FIXTURE_ALIAS -Target $env:FIXTURE_TARGET | Out-Null"])
+.env("FIXTURE_ALIAS",&link).env("FIXTURE_TARGET",&src).status().unwrap();
+        assert!(status.success());
+        assert!(pin(&link, true, false).is_err());
+        std::fs::remove_dir(link).unwrap();
+        std::fs::remove_dir(src).unwrap();
+        std::fs::remove_dir(root).unwrap()
     }
 }
