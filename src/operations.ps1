@@ -128,27 +128,13 @@ switch($action){
         $after=serviceInfo
         "$($after.State) - $($after.StartMode)"
     }
-    'jobs' {
-        $r=repository
-        $runs=api "repos/$repo/actions/runs?per_page=25"
-        $runners=api "repos/$repo/actions/runners?per_page=100"
-        $quota=api 'rate_limit'
-        [PSCustomObject]@{private=$r.private;remaining=$quota.resources.core.remaining;runners=@($runners.runners|Select-Object name,status,busy);runs=@($runs.workflow_runs | Select-Object id,name,status,conclusion,head_branch,head_sha,event,created_at,updated_at)} | ConvertTo-Json -Depth 6 -Compress
-    }
-    {$_ -in 'details','cancel','rerun-failed-jobs'} {
-        $null=repository
+    'jobs' { ciBoard }
+    {$_ -in 'cancel','rerun-failed-jobs'} {
+        $target=repository
+        if($target.permissions.push -ne $true){throw 'Write permission required'}
         if($id -notmatch '^[1-9][0-9]+$'){throw 'Invalid run'}
-        $route="repos/$repo/actions/runs/$id"
-        if($action -eq 'details'){
-            $jobs=api "$route/jobs?per_page=100"
-            foreach($j in $jobs.jobs){
-                "$($j.id)  $($j.name)  $($j.runner_name)  $($j.status)  $($j.conclusion)  $($j.started_at) - $($j.completed_at)"
-                foreach($step in $j.steps){"  $($step.name) - $($step.status) $($step.conclusion)"}
-            }
-        }else{
-            $null=api "$route/$action" 'POST'
-            "GitHub accepted $action for $id"
-        }
+        $null=api "repos/$repo/actions/runs/$id/$action" 'POST'
+        "GitHub accepted the request"
     }
     default {throw 'Unsupported request'}
 }

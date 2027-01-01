@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #[cfg(feature = "acceptance")]
 mod acceptance;
+mod ci;
 mod console;
 mod storage;
 mod tray;
@@ -284,7 +285,7 @@ fn open(path: &str) {
 impl eframe::App for Manager {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         #[cfg(feature = "acceptance")]
-        acceptance::capture(ctx, &mut self.page);
+        acceptance::capture(ctx, &mut self.page, &mut self.console);
         ctx.request_repaint_after(Duration::from_secs(1));
         if let Some(rx) = &self.pending
             && let Ok(report) = rx.try_recv()
@@ -316,8 +317,10 @@ impl eframe::App for Manager {
                 }
                 ui.heading("LCA Runner Manager");
                 ui.separator();
-                ui.label(&self.console.online);
-                ui.label(&self.console.local);
+                if self.page != 1 {
+                    ui.label(&self.console.online);
+                    ui.label(&self.console.local);
+                }
                 if self.page == 3 {
                     ui.label(&self.report.status);
                 }
@@ -343,6 +346,16 @@ impl eframe::App for Manager {
                 }
             });
         TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            if self.page == 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
+                    ui.separator();
+                    ui.label(self.console.board.schedule());
+                    ui.separator();
+                    ui.weak("Workflow logs open on GitHub");
+                });
+                return;
+            }
             ui.label(format!(
                 "v{}    •    Last analysis: {}    •    Automatic cleanup: {}",
                 env!("CARGO_PKG_VERSION"),
@@ -354,9 +367,9 @@ impl eframe::App for Manager {
             ));
         });
         CentralPanel::default().show(ctx,|ui|{
-ui.add_space(12.);ui.heading(RichText::new(NAV[self.page]).size(26.));ui.add_space(10.);
+ui.add_space(12.);if self.page==1&&self.preview.is_none(){self.console.jobs_toolbar(ui)}else{ui.heading(RichText::new(NAV[self.page]).size(26.));}ui.add_space(10.);
 self.console.controls(ui,&self.policy.service,self.pending.is_some()||self.preview.is_some());
-ScrollArea::both().show(ui,|ui|{
+ScrollArea::new([self.page!=1,true]).id_salt(self.page).show(ui,|ui|{
 if let Some(plan)=&self.preview{
 ui.heading(format!("Confirm deletion • {} files • {}",plan.len(),size(plan.iter().map(|f|f.size).sum())));
 ui.label("Confirm the service is disabled, all jobs have exited and no interactive runner can start. Permanent deletion.");
@@ -369,7 +382,7 @@ if self.page==0{ui.horizontal_wrapped(|ui|{
 ui.label(format!("Managed disk usage: {}    •    Free: {}",size(self.report.scan.sizes.iter().sum()),self.report.scan.free.map(size).unwrap_or("Unknown".into())));
 if ui.button("Review storage").clicked(){self.page=3}
 });}
-if self.page!=3{ui.add_enabled_ui(self.pending.is_none(),|ui|self.console.page(ui,self.page,&self.policy.service));}
+if self.page==1{self.console.page(ui,1,&self.policy.service)}else if self.page!=3{ui.add_enabled_ui(self.pending.is_none(),|ui|self.console.page(ui,self.page,&self.policy.service));}
 match self.page{
 3=>if self.pending.is_none() && self.console.task_idle(){self.dashboard(ui)}else{ui.spinner();},
 5=>{ui.heading("Cleanup history");for line in &self.report.history{ui.label(line);}},

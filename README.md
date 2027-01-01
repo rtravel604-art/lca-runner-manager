@@ -1,4 +1,4 @@
-# LCA Runner Manager 0.2
+# LCA Runner Manager 0.3
 
 Windows x64 desktop manager for a dedicated official GitHub Actions runner. A Rust/eframe frontend communicates with Windows Service Control Manager, the official runner and GitHub CLI. Windows-only preview, unsigned. Use isolated acceptance machines before production rollout.
 
@@ -6,7 +6,7 @@ Windows x64 desktop manager for a dedicated official GitHub Actions runner. A Ru
 
 Install the per-user setup or launch the portable executable. Authenticate the official GitHub CLI installed in Program Files using gh auth login in your interactive Windows profile. Use the OS credential store. The Manager consumes the existing CLI session. Keep separate read-only and administration scopes. Repository runner listing requires repository administration read permission. Actions write permission is needed for job changes.
 
-Enter owner/repository in Overview, then Refresh. The dashboard reads recent repository actions and runner availability. CI Jobs filters the last 25 runs, shows individual jobs and steps, and opens logs in GitHub. Confirm every cancellation and rerun. A rerun can execute code again. Logs and runner configuration stay local.
+Enter owner/repository in Overview, then Refresh. The dashboard reads recent repository actions and runner availability. CI Jobs shows running and queued jobs above five recently completed workflow runs. Expand Details for errors, step results, commit IDs and GitHub logs. See [Dashboard guide](CI-JOBS.md). Confirm every cancellation and rerun. A rerun can execute code again. Logs and runner configuration stay local.
 
 For fresh setup, use only a disposable trusted Windows machine. See [installation and recovery](OPERATIONS.md). The manager never registers a runner on launch. Use Settings to enter the official service name, then Apply. Closing Manager and uninstalling leave the runner intact.
 
