@@ -1,5 +1,5 @@
+use crate::ci::Board;
 use eframe::egui::*;
-use serde_json::Value;
 use std::{
     collections::VecDeque,
     io::Read,
@@ -10,10 +10,10 @@ use std::{
 };
 use sysinfo::{Networks, System};
 type Answer = Result<String, String>;
-fn execute(action: &str, repo: &str, service: &str, id: u64) -> Answer {
+fn execute(action: &str, repo: &str, service: &str, id: u64, limit: usize, cache: &str) -> Answer {
     if matches!(
         action,
-        "jobs" | "details" | "cancel" | "rerun-failed-jobs" | "configure"
+        "jobs" | "cancel" | "rerun-failed-jobs" | "configure"
     ) && !valid_repo(repo)
     {
         return Err("Invalid repository".into());
@@ -24,8 +24,10 @@ fn execute(action: &str, repo: &str, service: &str, id: u64) -> Answer {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            include_str!("operations.ps1"),
+            concat!(include_str!("ci.ps1"), "\n", include_str!("operations.ps1")),
         ])
+        .env("MANAGER_LIMIT", limit.to_string())
+        .env("MANAGER_CACHE", cache)
         .env("MANAGER_ACTION", action)
         .env("MANAGER_REPO", repo)
         .env("MANAGER_SERVICE", service)
@@ -39,7 +41,7 @@ fn execute(action: &str, repo: &str, service: &str, id: u64) -> Answer {
     let out = process.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        out.take(2_000_000).read_to_end(&mut bytes).map(|_| bytes)
+        out.take(8_000_000).read_to_end(&mut bytes).map(|_| bytes)
     });
     let start = Instant::now();
     loop {
@@ -47,7 +49,7 @@ fn execute(action: &str, repo: &str, service: &str, id: u64) -> Answer {
 Ok(Some(status)) if status.success()=>break,
 Ok(Some(_))=>return Err("Operation failed. Check permissions, service identity, GitHub CLI authentication and rate limits.".into()),
 Err(_)=>return Err("Process status unavailable".into()),
-_ if start.elapsed().as_secs()>if action=="configure"{270}else{40}=>{let _=process.kill();let _=process.wait();return Err("Timeout • verify state before retry".into())},
+_ if start.elapsed().as_secs()>if action=="configure"{270}else if action=="jobs"{150}else{40}=>{let _=process.kill();let _=process.wait();return Err("Timeout • verify state before retry".into())},
 _=>std::thread::sleep(Duration::from_millis(100))
 }
     }
@@ -161,9 +163,8 @@ pub struct Console {
     confirm: Option<(String, String, String, u64)>,
     pub status: String,
     diagnostics: String,
-    jobs: Value,
-    details: String,
-    filter: String,
+    pub board: Board,
+
     metrics: Receiver<Metrics>,
     config: mpsc::SyncSender<String>,
     pub local: String,
@@ -171,7 +172,7 @@ pub struct Console {
     tray: Option<crate::tray::Tray>,
     pub hidden: bool,
     events: VecDeque<String>,
-    last: Instant,
+
     pub online: String,
     pub notify: bool,
 }
@@ -184,9 +185,8 @@ impl Console {
             confirm: None,
             status: String::new(),
             diagnostics: String::new(),
-            jobs: Value::Null,
-            details: String::new(),
-            filter: String::new(),
+            board: Board::default(),
+
             metrics,
             config,
             local: "Checking local service".into(),
@@ -194,16 +194,16 @@ impl Console {
             tray: crate::tray::Tray::new(),
             hidden: false,
             events: VecDeque::new(),
-            last: Instant::now(),
+
             online: "Unknown".into(),
             notify: true,
         }
     }
     fn request(&mut self, a: &str, svc: &str, id: u64) {
-        if self.task.is_some() {
+        if self.task.is_some() || self.confirm.is_some() {
             return;
         }
-        if !matches!(a, "inspect" | "jobs" | "details") {
+        if !matches!(a, "inspect" | "jobs") {
             self.confirm = Some((a.into(), self.repo.clone(), svc.into(), id));
             return;
         }
@@ -212,14 +212,25 @@ impl Console {
     fn start(&mut self, action: String, service: String, id: u64) {
         let (tx, rx) = mpsc::channel();
         let target = self.repo.clone();
+        let limit = self.board.limit;
+        let cache = if action == "jobs" {
+            self.board.begin();
+            self.board.cache()
+        } else {
+            String::new()
+        };
         self.task = Some(Task {
             action: action.clone(),
             target: target.clone(),
             rx,
         });
-        self.status = format!("{action} in progress");
+        self.status = match action.as_str() {
+            "rerun-failed-jobs" => "Requesting a rerun…".into(),
+            "cancel" => "Requesting cancellation…".into(),
+            _ => format!("{action} in progress"),
+        };
         std::thread::spawn(move || {
-            let _ = tx.send(execute(&action, &target, &service, id));
+            let _ = tx.send(execute(&action, &target, &service, id, limit, &cache));
         });
     }
     pub fn tick(&mut self, ctx: &Context, service: &str, page: &mut usize, busy: bool) {
@@ -239,33 +250,49 @@ impl Console {
             }
         }
         if let Some(task) = &self.task
-            && let Ok(result) = task.rx.try_recv()
+            && let Some(result) = task.rx.try_recv().map_or_else(
+                |e| match e {
+                    mpsc::TryRecvError::Empty => None,
+                    mpsc::TryRecvError::Disconnected => Some(Err("Worker disconnected".into())),
+                },
+                Some,
+            )
         {
             let previous = self.online.clone();
-            let last_result = self.jobs["runs"].get(0).cloned();
+            let last_result = self.board.data["runs"].get(0).cloned();
+
+            if task.action == "jobs" && task.target != self.repo {
+                self.task = None;
+                self.status.clear();
+                return;
+            }
             self.status = match result {
-                Ok(data) if task.action == "jobs" && task.target == self.repo => {
-                    self.jobs = serde_json::from_str(&data).unwrap_or_default();
-                    self.online = self.jobs["runners"]
-                        .as_array()
-                        .map(|r| {
-                            format!(
-                                "{} runners • {} online • {} busy",
-                                r.len(),
-                                r.iter().filter(|x| x["status"] == "online").count(),
-                                r.iter().filter(|x| x["busy"] == true).count()
-                            )
-                        })
-                        .unwrap_or("Unknown".into());
-                    format!("GitHub • {} requests remaining", self.jobs["remaining"])
+                answer if task.action == "jobs" => {
+                    let message = self.board.accept(answer);
+                    self.online = if self.board.warning.is_empty() {
+                        self.board.data["runners"]
+                            .as_array()
+                            .map(|r| {
+                                format!(
+                                    "{} runners • {} online • {} busy",
+                                    r.len(),
+                                    r.iter().filter(|x| x["status"] == "online").count(),
+                                    r.iter().filter(|x| x["busy"] == true).count()
+                                )
+                            })
+                            .unwrap_or("Runner status unavailable".into())
+                    } else {
+                        "Connection error • stale".into()
+                    };
+                    message
+                }
+                Ok(_) if matches!(task.action.as_str(), "cancel" | "rerun-failed-jobs") => {
+                    self.board.manual = true;
+                    "Request accepted by GitHub".into()
                 }
                 Ok(data) if task.action == "inspect" => {
                     self.diagnostics = data;
                     "Diagnostics refreshed".into()
-                }
-                Ok(data) if task.action == "details" => {
-                    self.details = data;
-                    "Steps loaded".into()
                 }
                 Ok(data) => data,
                 Err(e) => {
@@ -292,14 +319,14 @@ impl Console {
             if self.notify
                 && (previous != self.online
                     || self.status.starts_with("Operation failed")
-                    || (last_result != self.jobs["runs"].get(0).cloned()
-                        && self.jobs["runs"][0]["status"] == "completed"))
+                    || (last_result != self.board.data["runs"].get(0).cloned()
+                        && self.board.data["runs"][0]["status"] == "completed"))
             {
                 if let Some(t) = &self.tray {
                     t.update(
                         &format!(
                             "{} - {} - {}",
-                            self.online, self.status, self.jobs["runs"][0]["conclusion"]
+                            self.online, self.status, self.board.data["runs"][0]["conclusion"]
                         ),
                         true,
                     );
@@ -309,14 +336,12 @@ impl Console {
                 ))
             }
         }
-        if !busy
-            && self.confirm.is_none()
-            && !self.repo.is_empty()
+        if self.confirm.is_none()
+            && valid_repo(&self.repo)
             && self.task.is_none()
-            && self.last.elapsed() > Duration::from_secs(90)
+            && self.board.ready()
         {
             self.request("jobs", service, 0);
-            self.last = Instant::now()
         }
         let event = crate::tray::poll();
         if event >= 0 {
@@ -346,16 +371,42 @@ impl Console {
         }
     }
     pub fn controls(&mut self, ui: &mut Ui, svc: &str, locked: bool) {
-        ui.label(&self.status);
+        if !matches!(self.status.as_str(), "Updated" | "jobs in progress")
+            && self.status != self.board.warning
+        {
+            ui.label(&self.status);
+        }
+        if self.task.as_ref().is_some_and(|task| task.action == "jobs") {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
         if let Some((action, repo, s, id)) = self.confirm.clone() {
-            ui.colored_label(Color32::ORANGE,format!("Confirm {action} • {repo} • {s} • run {id}. Service changes can interrupt active jobs."));
+            let valid_snapshot = id == 0
+                || (self.board.warning.is_empty()
+                    && self.board.data["write"] == true
+                    && self.board.waiting() == 0);
+            let prompt = match action.as_str() {
+                "cancel" => {
+                    format!("Cancel workflow run #{id} in {repo}? This stops all its active jobs.")
+                }
+                "rerun-failed-jobs" => format!(
+                    "Rerun failed jobs in {repo} • run #{id}? This executes workflow code again."
+                ),
+                _ => format!(
+                    "Confirm {action} • {repo} • {s}. Service changes can interrupt active jobs."
+                ),
+            };
+            ui.colored_label(Color32::ORANGE, prompt);
             ui.horizontal(|ui| {
                 if ui.button("Go back").clicked() {
                     self.confirm = None
                 }
                 if ui
                     .add_enabled(
-                        !locked && repo == self.repo && s == svc,
+                        !locked
+                            && valid_snapshot
+                            && repo == self.repo
+                            && s == svc
+                            && self.task.is_none(),
                         Button::new("Confirm action"),
                     )
                     .clicked()
@@ -366,13 +417,39 @@ impl Console {
             });
         }
     }
+    fn reset_repo(&mut self) {
+        self.board.reset();
+        self.online = "Unknown".into();
+        self.status.clear();
+        self.confirm = None;
+    }
+    pub fn jobs_toolbar(&mut self, ui: &mut Ui) {
+        let loading = self.task.as_ref().is_some_and(|t| t.action == "jobs");
+        let before = self.repo.clone();
+        self.board.toolbar(ui, &mut self.repo, loading);
+        if before != self.repo {
+            self.reset_repo()
+        }
+        if !self.repo.is_empty() && !valid_repo(&self.repo) {
+            ui.colored_label(Color32::ORANGE, "Use owner/repository on GitHub.com.");
+        }
+    }
     pub fn page(&mut self, ui: &mut Ui, page: usize, svc: &str) {
+        if page == 1 {
+            if let Some((a, id)) = self
+                .board
+                .render(ui, &self.repo, &self.local, self.task_idle())
+            {
+                self.request(a, svc, id)
+            }
+            return;
+        }
         ui.add_enabled_ui(self.task.is_none()&&self.confirm.is_none(),|ui|{
-if matches!(page,0|1|4|6){
+if matches!(page,0|4|6){
 ui.horizontal_wrapped(|ui|{
 ui.label("GitHub.com");
-if ui.add(TextEdit::singleline(&mut self.repo).hint_text("owner/repository")).changed(){self.jobs=Value::Null;self.last=Instant::now();self.online="Unknown".into();self.details.clear()}
-if ui.button("Refresh jobs and runners").clicked(){self.request("jobs",svc,0)}
+if ui.add_enabled(self.confirm.is_none(),TextEdit::singleline(&mut self.repo).hint_text("owner/repository")).changed(){self.reset_repo()}
+if ui.button("Refresh jobs and runners").clicked(){self.board.manual=true}
 if ui.button("Diagnostics").clicked(){self.request("inspect",svc,0)}
 });
 }
@@ -382,29 +459,12 @@ ui.label(if svc.is_empty(){"Enter the service name in Settings."}else{svc});
 ui.horizontal_wrapped(|ui|{for a in ["start","stop","restart","disable","enable"]{if ui.button(a).clicked(){self.request(a,svc,0)}}});
 ui.label("Disable startup and stop after draining jobs. Enable restores Automatic startup.");
 ui.label(&self.diagnostics);
-if !self.jobs.is_null(){ui.label(format!("Repository private: {}",self.jobs["private"]));}
+if !self.board.data.is_null(){ui.label(format!("Repository private: {}",self.board.data["private"]));}
 }
 match page{
-0|1=>{
-if page==0&&let Some(m)=self.samples.back(){ui.heading(format!("CPU {:.1}%    •    RAM {} / {}",m.cpu,crate::size(m.used),crate::size(m.total)));}
-if page==1{ui.label("Filter by branch, event, status or conclusion");ui.text_edit_singleline(&mut self.filter);ui.label(&self.details);}
-let repo=self.repo.clone();
-if self.jobs.is_null(){ui.weak("Enter a repository and refresh to load recent runs. Sign in with gh auth login first.");}
-if let Some(runners)=self.jobs["runners"].as_array(){for r in runners{ui.label(format!("{}   {}   busy: {}",r["name"],r["status"],r["busy"]));}}
-let mut action=None;
-if let Some(runs)=self.jobs["runs"].as_array(){for run in runs.iter().filter(|v|v.to_string().to_lowercase().contains(&self.filter.to_lowercase())).take(if page==0{3}else{25}){
-let Some(id)=run["id"].as_u64() else{continue};
-ui.group(|ui|{
-ui.strong(format!("#{id}   {}   {}   {}",run["name"],run["status"],run["conclusion"]));
-ui.label(format!("{} • {} • {} • {}",run["head_branch"],run["event"],run["created_at"],run["head_sha"]));
-ui.horizontal_wrapped(|ui|{
-ui.hyperlink_to("Workflow logs",format!("https://github.com/{repo}/actions/runs/{id}"));
-if ui.button("Job steps").clicked(){action=Some(("details",id))}
-if run["status"]=="in_progress"||run["status"]=="queued"{if ui.button("Cancel run").clicked(){action=Some(("cancel",id))}}
-else if run["conclusion"]=="failure"&&ui.button("Rerun failed jobs").clicked(){action=Some(("rerun-failed-jobs",id))}
-});});
-}}
-if let Some((a,id))=action{self.request(a,svc,id)}
+0=>{
+if let Some(m)=self.samples.back(){ui.heading(format!("CPU {:.1}%    •    RAM {} / {}",m.cpu,crate::size(m.used),crate::size(m.total)));}
+self.board.overview(ui,&self.repo);
 },
 2=>{
 if let Some(m)=self.samples.back(){
@@ -486,11 +546,107 @@ mod tests {
         assert!(valid_repo("org/team.service"));
     }
     #[test]
+    #[ignore = "Read-only live check requires authenticated Windows GitHub CLI"]
+    fn public_dashboard_projection() {
+        let repo = std::env::var("MANAGER_PUBLIC_TEST").unwrap();
+        assert_eq!(repo, "rtravel604-art/lca-runner-manager");
+        let mut snapshot = Board::default();
+        let read = |keys: &str| execute("jobs", &repo, "", 0, 5, keys);
+        snapshot.accept(read(""));
+        assert!(snapshot.warning.is_empty());
+        assert_eq!(snapshot.data["private"], false);
+        assert!(snapshot.data["remaining"].is_u64());
+        assert!(
+            snapshot.data["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["jobs"].as_array().is_some_and(|j| j.len() > 1))
+        );
+        let keys = snapshot.cache();
+        assert!(!keys.is_empty());
+        let fresh = read(&keys).unwrap();
+        assert!(fresh.contains(r#""cached":true"#));
+        snapshot.accept(Ok(fresh));
+        assert!(snapshot.warning.is_empty());
+    }
+    #[test]
+    #[ignore = "Opt-in read-only PR field comparison. Does not save or print remote content."]
+    fn verify_pull_context() {
+        let repo = std::env::var("MANAGER_VERIFY_TARGET").unwrap();
+        let pr = std::env::var("MANAGER_VERIFY_PR")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(valid_repo(&repo) && pr > 0);
+        let mut dashboard = Board::default();
+        let mut hits = 0;
+        for pass in 0..2 {
+            let raw = execute("jobs", &repo, "", 0, 5, &dashboard.cache()).unwrap();
+            if pass == 1 {
+                assert!(dashboard.cache().contains(&format!("pr-{pr}")));
+            }
+            dashboard.accept(Ok(raw));
+            assert!(dashboard.warning.is_empty(), "Snapshot unavailable");
+            let row = dashboard.data["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|run| run["pr"] == pr)
+                .expect("No recent matching run");
+            let github = Command::new(r"C:\Program Files\GitHub CLI\gh.exe")
+                .args([
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    &format!("repos/{repo}/pulls/{pr}"),
+                ])
+                .output()
+                .unwrap();
+            assert!(github.status.success());
+            let expected: serde_json::Value = serde_json::from_slice(&github.stdout).unwrap();
+            let actual = &row["pull"];
+            assert!(expected["title"] == actual["title"] && expected["title"].is_string());
+            let body = expected["body"].as_str().unwrap_or("").trim();
+            assert!(
+                actual["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && body.starts_with(s))
+            );
+            assert!(row["branch"] == expected["head"]["ref"]);
+            assert!(row["summary"].is_string());
+            let jobs = row["jobs"].as_array().unwrap();
+            let running = jobs.iter().filter(|j| j["state"] == "in_progress").count();
+            let current = jobs
+                .iter()
+                .filter(|j| {
+                    j["steps"]
+                        .as_array()
+                        .is_some_and(|s| s.iter().any(|step| step["status"] == "in_progress"))
+                })
+                .count();
+            let assigned = jobs
+                .iter()
+                .filter(|j| j["runner"].as_str().is_some_and(|name| !name.is_empty()))
+                .count();
+            eprintln!(
+                "Verified title, summary, description, branch. Jobs: {} running: {running} assigned: {assigned} current steps: {current}",
+                jobs.len()
+            );
+            hits += 1;
+        }
+        assert_eq!(hits, 2);
+    }
+    #[test]
     fn offline_failure() {
-        assert!(execute("jobs", "../", "", 0).is_err());
+        assert!(execute("jobs", "../", "", 0, 5, "").is_err());
     }
     #[test]
     fn inspect_local_prerequisites() {
-        assert!(execute("inspect", "", "", 0).unwrap().contains("git"));
+        assert!(
+            execute("inspect", "", "", 0, 5, "")
+                .unwrap()
+                .contains("git")
+        );
     }
 }

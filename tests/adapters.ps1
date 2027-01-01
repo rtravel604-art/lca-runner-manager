@@ -33,3 +33,4 @@ function Get-CimInstance { [pscustomobject]@{StartName='LocalSystem';PathName='C
 $env:MANAGER_SERVICE='actions.runner.test'
 denied {serviceInfo}
 Write-Output 'Repository, public-registration refusal, rate limiting, outage, invalid service and image mismatch passed'
+& "$PSScriptRoot/ci.ps1"
