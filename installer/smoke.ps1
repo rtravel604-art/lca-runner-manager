@@ -13,22 +13,43 @@ $env:LOCALAPPDATA=Join-Path $env:RUNNER_TEMP "profile-$([guid]::NewGuid())"
 $settings=Join-Path $env:LOCALAPPDATA 'LcaRunnerManager'
 New-Item -ItemType Directory $settings | Out-Null
 Set-Content "$settings/storage.json" '{"truncated":'
-$p=Start-Process $binary -PassThru
-try{
-    for($i=0;$i -lt 60;$i++){
-        Start-Sleep -Milliseconds 300
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class AppWindow {
+    [DllImport("user32.dll", SetLastError=true)] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+}
+"@
+function waitForDashboard($p){
+    for($i=0;$i -lt 120;$i++){
+        Start-Sleep -Milliseconds 400
         $p.Refresh()
-        if($p.HasExited){throw "Unexpected app exit: $($p.ExitCode)"}
-        if($p.MainWindowHandle -and (Test-Path "$settings/storage.json")){
+        if($p.HasExited){throw "Unexpected app exit $($p.ExitCode)"}
+        if($p.MainWindowHandle -and $p.MainWindowTitle -like '*Runner Manager*' -and (Test-Path "$settings/storage.json")){
             try{$data=Get-Content -Raw "$settings/storage.json" | ConvertFrom-Json}catch{continue}
-            if($data.Count -eq 2 -and !$data[0].enabled){break}
+            if($data.Count -eq 2 -and !$data[0].enabled){return}
         }
     }
-    if($i -eq 60){throw "Startup/recovery failed"}
-    $null=$p.CloseMainWindow()
-    if(!$p.WaitForExit(15000)){throw "Shutdown timeout"}
-}finally{
-    if(!$p.HasExited){$p.Kill()}
+    throw "No recovered dashboard"
+}
+foreach($test in 'interruption','close'){
+    $p=Start-Process $binary -PassThru
+    try{
+        waitForDashboard $p
+        Write-Host "Verified $test : $($p.MainWindowTitle), settings valid, schedule inactive"
+        if($test -eq 'interruption'){
+            $p.Kill()
+        }else{
+            Start-Sleep -Seconds 4
+            $p.Refresh()
+            if(!$p.Responding){throw "Dashboard unresponsive"}
+            if(![AppWindow]::PostMessage($p.MainWindowHandle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)){throw "Close message failed"}
+        }
+        if(!$p.WaitForExit(35000)){throw "Shutdown timed out: $test"}
+        if($test -eq 'close' -and $p.ExitCode){throw "Normal shutdown failed: $($p.ExitCode)"}
+    }finally{
+        if(!$p.HasExited){$p.Kill()}
+    }
 }
 runChecked "$target\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
 if(Test-Path $binary){throw "Uninstall failed"}
