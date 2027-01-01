@@ -395,6 +395,18 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "LCA Runner Manager",
         eframe::NativeOptions {
+            wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+                wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+                    eframe::egui_wgpu::WgpuSetupCreateNew {
+                        instance_descriptor: wgpu::InstanceDescriptor {
+                            backends: wgpu::Backends::DX12,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            },
             viewport: ViewportBuilder::default()
                 .with_inner_size([1280., 800.])
                 .with_min_inner_size([900., 600.]),

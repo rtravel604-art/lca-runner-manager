@@ -18,7 +18,7 @@ try{
     for($i=0;$i -lt 60;$i++){
         Start-Sleep -Milliseconds 300
         $p.Refresh()
-        if($p.HasExited){throw "Unexpected exit"}
+        if($p.HasExited){throw "Unexpected app exit: $($p.ExitCode)"}
         if($p.MainWindowHandle -and (Test-Path "$settings/storage.json")){
             try{$data=Get-Content -Raw "$settings/storage.json" | ConvertFrom-Json}catch{continue}
             if($data.Count -eq 2 -and !$data[0].enabled){break}

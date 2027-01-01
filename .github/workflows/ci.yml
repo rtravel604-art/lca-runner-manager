@@ -3,6 +3,14 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
+  audit:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --locked --profile dev
+      - run: cargo audit
   windows:
     runs-on: windows-latest
     env:
@@ -27,8 +35,8 @@ jobs:
           cargo test --locked --all-targets
       - shell: powershell
         run: ./tests/adapters.ps1
-      - run: cargo install cargo-audit --locked --profile dev
-      - run: cargo audit
+
+
       - run: cargo build --locked --release
       - shell: pwsh
         run: |

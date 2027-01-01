@@ -5,13 +5,15 @@ edition="2024"
 license="MIT"
 
 [dependencies]
-eframe={version="0.31",default-features=false,features=["glow","default_fonts"]}
+eframe={version="0.31",default-features=false,features=["wgpu","default_fonts"]}
 serde={version="1",features=["derive"]}
 serde_json="1"
 windows-sys={version="0.61",features=["Win32_Storage_FileSystem","Win32_System_Services","Win32_System_Diagnostics_ToolHelp","Win32_Security","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_System_LibraryLoader","Win32_Graphics_Gdi"]}
 sysinfo="0.37"
+wgpu={version="24",default-features=false,features=["dx12"]}
 [features]
 acceptance=["dep:png"]
 [dependencies.png]
 version="0.18"
 optional=true
+
