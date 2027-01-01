@@ -28,7 +28,7 @@ pub fn free(p: &Path) -> io::Result<u64> {
 }
 pub fn pin(p: &Path, dir: bool, delete: bool) -> io::Result<(File, BY_HANDLE_FILE_INFORMATION)> {
     let f = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | if delete { DELETE } else { 0 })
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | if delete { DELETE } else { 0 })
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(p)?;
@@ -84,6 +84,20 @@ pub fn idle(service: &str, root: &Path) -> io::Result<()> {
         let cfg = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
         let mut needed = 0;
         check(QueryServiceConfigW(svc.0, cfg, 8192, &mut needed) != 0)?;
+        let account = (*cfg).lpServiceStartName;
+        if account.is_null() {
+            return Err(Error::other("Missing account"));
+        }
+        let mut len = 0;
+        while len < 256 && *account.add(len) != 0 {
+            len += 1
+        }
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(account, len));
+        if !name.eq_ignore_ascii_case(r"NT AUTHORITY\NETWORK SERVICE")
+            && !name.eq_ignore_ascii_case(r"NT AUTHORITY\NetworkService")
+        {
+            return Err(Error::other("Expected Network Service"));
+        }
         let mut expected = wide(&root.join("bin/RunnerService.exe"));
         expected.pop();
         let mut actual = Vec::new();
@@ -127,7 +141,13 @@ pub fn maintenance(root: &Path, service: &str) -> io::Result<Vec<File>> {
         pin(root, true, false)?.0,
         pin(&root.join("bin"), true, false)?.0,
     ];
-    for name in ["Runner.Listener.exe", "Runner.Listener.dll"] {
+    for name in [
+        "Runner.Listener.exe",
+        "Runner.Listener.dll",
+        "Runner.Worker.exe",
+        "Runner.Worker.dll",
+        "RunnerService.exe",
+    ] {
         let f = OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -143,4 +163,42 @@ pub fn maintenance(root: &Path, service: &str) -> io::Result<Vec<File>> {
     }
     idle(service, root)?;
     Ok(locks)
+}
+
+/// Return true only for the built-in Network Service SID S-1-5-20.
+pub fn runner_owned(file: &File) -> io::Result<bool> {
+    use windows_sys::Win32::Security::*;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetSecurityInfo(
+            handle: HANDLE,
+            object: u32,
+            mask: u32,
+            owner: *mut PSID,
+            group: *mut PSID,
+            dacl: *mut *mut ACL,
+            sacl: *mut *mut ACL,
+            descriptor: *mut PSECURITY_DESCRIPTOR,
+        ) -> u32;
+    }
+    unsafe {
+        let mut owner = null_mut();
+        let mut descriptor = null_mut();
+        let result = GetSecurityInfo(
+            file.as_raw_handle(),
+            1,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if result != 0 {
+            return Err(Error::from_raw_os_error(result as i32));
+        }
+        let valid = !owner.is_null() && IsWellKnownSid(owner, WinNetworkServiceSid) != 0;
+        LocalFree(descriptor);
+        Ok(valid)
+    }
 }

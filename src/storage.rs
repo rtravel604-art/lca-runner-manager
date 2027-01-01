@@ -130,7 +130,10 @@ impl Scan {
                 .is_ok_and(|age| age.as_secs() >= 86400 * u64::from(days))
             {
                 match identity(&path, g, false) {
-                    Ok((_, entry)) => self.files.push(entry),
+                    Ok((file, entry)) if runner_owned(&file)? => self.files.push(entry),
+                    Ok(_) => self
+                        .issues
+                        .push(format!("Untrusted owner: {}", path.display())),
                     Err(e) => self.issues.push(format!("Skipped {}: {e}", path.display())),
                 }
             }
@@ -228,12 +231,18 @@ fn erase(root: &Path, entry: &Entry, gate: impl Fn() -> io::Result<()>) -> io::R
     if current != *entry {
         return Err(Error::other("Changed since preview"));
     }
+    if root == Path::new(ROOT) && !runner_owned(&file)? {
+        return Err(Error::other("Owner changed"));
+    }
     gate()?;
     remove(&file)
 }
 pub fn clean(policy: &Policy, files: Vec<Entry>) -> Vec<String> {
     let start = SystemTime::now();
     let root = Path::new(ROOT);
+    if files.is_empty() {
+        return vec!["No approved files".into()];
+    }
     let mut history = vec![format!("{start:?} • {} candidates", files.len())];
     let before = free(root);
     let _locks = match maintenance(root, &policy.service) {
@@ -315,6 +324,22 @@ mod tests {
         fs::write(&path, b"changed").unwrap();
         assert!(erase(&root, &entry, || Ok(())).is_err());
         let fresh = identity(&path, 0, false).unwrap().1;
+        assert!(
+            erase(&root, &fresh, || {
+                fs::rename(&dir, root.join("swapped"))?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(path.exists());
+        assert!(
+            erase(&root, &fresh, || {
+                fs::rename(&path, &outside)?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(path.exists());
         erase(&root, &fresh, || Ok(())).unwrap();
         assert!(!path.exists());
         fs::remove_dir_all(root).unwrap();

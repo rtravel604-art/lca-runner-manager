@@ -25,6 +25,8 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
+      - shell: powershell
+        run: ./tests/adapters.ps1
       - run: cargo install cargo-audit --locked
       - run: cargo audit
       - run: cargo build --locked --release
@@ -37,6 +39,9 @@ jobs:
           Get-ChildItem dist/*.exe | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)"
           } | Set-Content dist/SHA256SUMS -Encoding ascii
+      - name: Exercise installer and recovery in disposable profile
+        shell: pwsh
+        run: ./installer/smoke.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: manager-windows-x64

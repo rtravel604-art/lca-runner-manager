@@ -20,7 +20,7 @@ Name: "{userstartup}\LCA Runner Manager"; Filename: "{app}\lca-runner-manager.ex
 [Code]
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
-  if Step = usPostUninstall then
+  if (Step = usPostUninstall) and (not UninstallSilent) then
     if MsgBox('Delete Manager storage settings and cleanup history?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DeleteFile(ExpandConstant('{localappdata}\LcaRunnerManager\storage.json'));
 end;

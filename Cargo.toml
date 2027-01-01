@@ -9,3 +9,10 @@ eframe={version="0.31",default-features=false,features=["glow","default_fonts"]}
 serde={version="1",features=["derive"]}
 serde_json="1"
 windows-sys={version="0.61",features=["Win32_Storage_FileSystem","Win32_System_Services","Win32_System_Diagnostics_ToolHelp","Win32_Security"]}
+tray-icon="0.21"
+sysinfo="0.37"
+[features]
+acceptance=["dep:png"]
+[dependencies.png]
+version="0.18"
+optional=true
