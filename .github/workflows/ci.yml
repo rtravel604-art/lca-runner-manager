@@ -1,0 +1,27 @@
+name: CI
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: project
+        shell: pwsh
+        run: |
+          if ((Test-Path Cargo.toml) -and (Test-Path Cargo.lock)) {
+            "ready=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "Skipping until Cargo.toml and Cargo.lock exist."
+          }
+      - if: steps.project.outputs.ready == 'true'
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets

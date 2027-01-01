@@ -1,0 +1,47 @@
+name: Release
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: project
+        shell: pwsh
+        run: |
+          if ((Test-Path Cargo.toml) -and (Test-Path Cargo.lock)) {
+            "ready=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "Skipping until Cargo.toml and Cargo.lock exist."
+          }
+      - id: package
+        if: steps.project.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          if (!(Test-Path installer/setup.iss)) {
+            Write-Host "Skipping until installer/setup.iss exists."
+            exit 0
+          }
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          iscc /Odist installer/setup.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $files = @(Get-ChildItem dist/*.exe -File)
+          if ($files.Count -ne 1) { throw "Expected one installer" }
+          $hash = (Get-FileHash $files[0].FullName -Algorithm SHA256).Hash
+          "$hash  $($files[0].Name)" | Set-Content dist/SHA256SUMS -Encoding ascii
+          "built=true" >> $env:GITHUB_OUTPUT
+      - if: steps.package.outputs.built == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-x64
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error
