@@ -1,29 +1,25 @@
-# LCA Runner Manager
+# LCA Runner Manager 0.2
 
-Windows x64 storage preview for the official GitHub Actions runner. Rust and eframe. The current development build implements storage, cleanup history and storage settings. Other runner-management integrations are pending.
+Windows x64 desktop manager for a dedicated official GitHub Actions runner. A Rust/eframe frontend communicates with Windows Service Control Manager, the official runner and GitHub CLI. Windows-only preview, unsigned. Use isolated acceptance machines before production rollout.
 
-## Build
+## Setup
 
-Use stable Rust MSVC and Visual Studio C++ Build Tools. Run cargo build --release. For the per-user installer use cargo build --release --target x86_64-pc-windows-msvc then ISCC installer/setup.iss with Inno Setup 6. CI is manually dispatched on Windows and retains artifacts for seven days. Builds are unsigned.
+Install the per-user setup or launch the portable executable. Authenticate the official GitHub CLI installed in Program Files using gh auth login in your interactive Windows profile. Use the OS credential store. The Manager consumes the existing CLI session. Keep separate read-only and administration scopes. Repository runner listing requires repository administration read permission. Actions write permission is needed for job changes.
 
-## Storage
+Enter owner/repository in Overview, then Refresh. The dashboard reads recent repository actions and runner availability. CI Jobs filters the last 25 runs, shows individual jobs and steps, and opens logs in GitHub. Confirm every cancellation and rerun. A rerun can execute code again. Logs and runner configuration stay local.
 
-Only use a dedicated, trusted, single-service installation at C:\actions-runner with the standard _work directory. Never place personal data or source repositories in cleanup folders. Keep development and secrets outside this tree. Do not use shared roots, interactive runners or concurrent administrative changes. A filename alone cannot establish ownership.
+For fresh setup, use only a disposable trusted Windows machine. See [installation and recovery](OPERATIONS.md). The manager never registers a runner on launch. Use Settings to enter the official service name, then Apply. Closing Manager and uninstalling leave the runner intact.
 
-Enter the full actions.runner. service name in Settings. Drain jobs, stop the service and set startup to Disabled in Windows Services before maintenance. Manager requires the matching service path, checks local runner processes and holds the listener files exclusively. Restore startup after maintenance. Manager never stops the service for you.
+## Monitoring and cleanup
 
-Analyze after changing retention or presets. Sizes are logical bytes under _work and _diag, excluding inaccessible entries and reparse points. Other workspace includes checkouts. Projected savings assume successful removal. Volume free-space delta includes other concurrent writes.
+Resources samples CPU, RAM, network counters and process I/O every two seconds. Runner totals require a matching configured service and executable. Manager keeps 90 samples. Settings can hide the dashboard in the Windows notification area. Right-click the icon to restore the window, request service changes or exit.
 
-- Quick targets aged .tmp files under _work\_temp.
-- Recommended adds old Worker and Runner logs in _diag and stale incremental objects in _work\_build\incremental.
-- Deep includes retained-age Cargo archives in _work\_cargo\registry\cache and preserves compiled dependencies.
-- Custom selects categories independently.
-- Full Build Reset includes generated hashed dependencies under _work\_build\deps and bypasses age only for manual build products. It leaves other target directories untouched.
+Storage scans the runner work and diagnostic roots. Select eligible generated files under session approvals. Select manual or scheduled categories. Analyze again after retention changes and review the entire manual deletion list. Quick covers temporary files. Recommended includes logs and incremental builds. Deep adds Cargo archives. Custom enables individual groups. Full Build Reset includes compiled dependencies and bypasses age for manual builds. The tool cache and normal source directories remain excluded.
 
-The build and Cargo directories are opt-in workflow conventions. Existing checkouts and runner tools are measurement only. Review every candidate. Deletion is permanent. Auto runs while Manager is open, respects retention and requires separate approval. Apply settings to persist. Review Logs for skips. Settings and the latest 5000 history lines are local to the Windows profile. Protect that profile and restrict runner write access. A crash can interrupt history recording.
+Scheduled cleanup requires session approval and only operates while Manager is open. New files always require new approval. Schedule deletion never inherits the manual reset age override. Disable service startup and stop the service after jobs drain. Manager blocks on unrecognized installations, uncertain state, unsafe links or active runners. Restore startup separately. Logs distinguish deleted file lengths from changes in free volume space, which include unrelated writes.
 
-## Private CI migration proposal
+## Verification
 
-Keep hosted Windows checks until a restricted service account passes a private, trusted workflow toolchain probe. Verify Git, Rust, MSVC, SDK and repository-specific tools from that job. Use the official runner configuration wizard locally with a short-lived repository token and a dedicated account. Never register to this public project. Restricted accounts do not isolate hostile code like VMs.
+Use the stable Rust MSVC x64 toolchain with Visual Studio C++ Build Tools. Run cargo fmt --check, cargo clippy --locked --all-targets --all-features -- -D warnings, cargo test --locked --all-targets and cargo build --locked --release. Run tests/adapters.ps1 from PowerShell. The acceptance feature captures application frames only when MANAGER_ACCEPTANCE=1. Always use an isolated LOCALAPPDATA directory and a clean host. Keep captures and private settings out of Git.
 
-For trusted post-merge jobs trial runs-on: [self-hosted, Windows, X64, lca-ci]. Keep untrusted pre-merge changes on hosted Windows. Verify check names and required gates before switching any trusted pre-merge jobs or retiring Ubuntu triggers. Preserve every verification gate. Roll back by restoring windows-latest and draining the runner. Repository rules require local review.
+Manual Windows CI also runs cargo audit and builds a per-user Inno Setup installer. The installer smoke test runs on a disposable Windows worker. Verify SHA256SUMS before installation. No automatic release publishing.

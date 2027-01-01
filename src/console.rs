@@ -9,10 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 use sysinfo::{Networks, System};
-use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder,
-    menu::{Menu, MenuEvent, MenuItem},
-};
 type Answer = Result<String, String>;
 fn execute(action: &str, repo: &str, service: &str, id: u64) -> Answer {
     if matches!(
@@ -60,43 +56,6 @@ _=>std::thread::sleep(Duration::from_millis(100))
         .map_err(|_| "Reader failed")?
         .map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&bytes).trim().into())
-}
-fn tray() -> Option<TrayIcon> {
-    let menu = Menu::new();
-    for (i, title) in [
-        "Show dashboard",
-        "Start",
-        "Stop",
-        "Restart",
-        "Open Actions",
-        "Exit Manager",
-    ]
-    .iter()
-    .enumerate()
-    {
-        menu.append(&MenuItem::with_id(i.to_string(), *title, true, None))
-            .ok()?;
-    }
-    let mut pixels = Vec::new();
-    for y in 0..32 {
-        for x in 0..32 {
-            pixels.extend(
-                if (7..12).contains(&x) && (6..26).contains(&y)
-                    || (22..26).contains(&y) && (7..25).contains(&x)
-                {
-                    [255, 255, 255, 255]
-                } else {
-                    [32, 101, 197, 255]
-                },
-            )
-        }
-    }
-    TrayIconBuilder::new()
-        .with_icon(Icon::from_rgba(pixels, 32, 32).ok()?)
-        .with_menu(Box::new(menu))
-        .with_tooltip("Runner Manager")
-        .build()
-        .ok()
 }
 #[derive(Default)]
 struct Metrics {
@@ -209,7 +168,7 @@ pub struct Console {
     config: mpsc::SyncSender<String>,
     pub local: String,
     samples: VecDeque<Metrics>,
-    tray: Option<TrayIcon>,
+    tray: Option<crate::tray::Tray>,
     pub hidden: bool,
     events: VecDeque<String>,
     last: Instant,
@@ -232,7 +191,7 @@ impl Console {
             config,
             local: "Checking local service".into(),
             samples: VecDeque::new(),
-            tray: tray(),
+            tray: crate::tray::Tray::new(),
             hidden: false,
             events: VecDeque::new(),
             last: Instant::now(),
@@ -266,6 +225,13 @@ impl Console {
     pub fn tick(&mut self, ctx: &Context, service: &str, page: &mut usize, busy: bool) {
         let _ = self.config.try_send(service.to_owned());
         if let Ok(m) = self.metrics.try_recv() {
+            if self.notify
+                && self.local.starts_with("Running")
+                && !m.service.starts_with("Running")
+                && let Some(t) = &self.tray
+            {
+                t.update("Runner service left the running state", true)
+            }
             self.local = m.service.clone();
             self.samples.push_back(m);
             if self.samples.len() > 90 {
@@ -321,7 +287,7 @@ impl Console {
             self.events.truncate(150);
             self.task = None;
             if let Some(t) = &self.tray {
-                let _ = t.set_tooltip(Some(format!("Runner Manager • {}", self.online)));
+                t.update(&format!("{} - {}", self.online, self.status), false);
             }
             if self.notify
                 && (previous != self.online
@@ -329,6 +295,15 @@ impl Console {
                     || (last_result != self.jobs["runs"].get(0).cloned()
                         && self.jobs["runs"][0]["status"] == "completed"))
             {
+                if let Some(t) = &self.tray {
+                    t.update(
+                        &format!(
+                            "{} - {} - {}",
+                            self.online, self.status, self.jobs["runs"][0]["conclusion"]
+                        ),
+                        true,
+                    );
+                }
                 ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
                     UserAttentionType::Informational,
                 ))
@@ -343,8 +318,9 @@ impl Console {
             self.request("jobs", service, 0);
             self.last = Instant::now()
         }
-        if let Ok(event) = MenuEvent::receiver().try_recv() {
-            let key = event.id.0.as_str();
+        let event = crate::tray::poll();
+        if event >= 0 {
+            let key = &*event.to_string();
             if key == "5" {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
@@ -461,6 +437,18 @@ _=>{}
     }
 }
 impl Console {
+    pub fn disk_alert(&self, free: Option<u64>, threshold: u32) {
+        if self.notify
+            && let Some(bytes) = free
+            && bytes < u64::from(threshold) * 1_000_000_000
+            && let Some(t) = &self.tray
+        {
+            t.update(
+                &format!("Low disk space: {} available", crate::size(bytes)),
+                true,
+            )
+        }
+    }
     pub fn task_idle(&self) -> bool {
         self.task.is_none() && self.confirm.is_none()
     }

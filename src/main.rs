@@ -3,6 +3,7 @@
 mod acceptance;
 mod console;
 mod storage;
+mod tray;
 mod windows;
 use eframe::egui::*;
 use std::{
@@ -288,6 +289,7 @@ impl eframe::App for Manager {
         if let Some(rx) = &self.pending
             && let Ok(report) = rx.try_recv()
         {
+            self.console.disk_alert(report.scan.free, self.policy.low);
             self.report = report;
             self.updated = Some(Instant::now());
             self.pending = None
@@ -363,6 +365,10 @@ ui.horizontal(|ui|{if ui.button("Cancel").clicked(){self.preview=None}else{confi
 if confirm{let files=self.preview.take();self.run(files,false)}else if let Some(files)=&self.preview{for f in files{ui.label(format!("{} • {} • {}",LABELS[f.group],size(f.size),f.path.display()));}}
 return
 }
+if self.page==0{ui.horizontal_wrapped(|ui|{
+ui.label(format!("Managed disk usage: {}    •    Free: {}",size(self.report.scan.sizes.iter().sum()),self.report.scan.free.map(size).unwrap_or("Unknown".into())));
+if ui.button("Review storage").clicked(){self.page=3}
+});}
 if self.page!=3{ui.add_enabled_ui(self.pending.is_none(),|ui|self.console.page(ui,self.page,&self.policy.service));}
 match self.page{
 3=>if self.pending.is_none() && self.console.task_idle(){self.dashboard(ui)}else{ui.spinner();},

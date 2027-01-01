@@ -32,7 +32,7 @@ function serviceInfo {
     }
     $sid=([System.Security.Principal.NTAccount]$svc.StartName).Translate([System.Security.Principal.SecurityIdentifier]).Value
     if($sid -ne 'S-1-5-20'){throw 'Only NETWORK SERVICE is supported'}
-    if(Get-LocalGroupMember -SID S-1-5-32-544 | Where-Object {$_.SID.Value -in @($sid,'S-1-1-0','S-1-5-11','S-1-5-6')}){throw 'Unsafe administrators membership'}
+    restrictedAccount
     return $svc
 }
 function installRunner {
@@ -67,6 +67,12 @@ switch($action){
         "Runner config present: $(Test-Path "$root\.runner")"
         "Build tools: $(Test-Path "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*")"
         "Windows SDK: $(Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\*")"
+        if(Test-Path "$root\.runner"){
+            $registration=Get-Content -Raw -LiteralPath "$root\.runner" | ConvertFrom-Json
+            "Local runner: $($registration.agentName) - ID $($registration.agentId)"
+            if($repo){"Matching registration: $($registration.gitHubUrl.TrimEnd('/') -eq "https://github.com/$repo")"}
+            if(Test-Path "$root\bin\Runner.Listener.exe"){ "Version: $((Get-Item "$root\bin\Runner.Listener.exe").VersionInfo.ProductVersion)" }
+        }
         if($env:MANAGER_SERVICE){$s=serviceInfo; "Verified Network Service - $($s.State) - $($s.StartMode)"}
     }
 
